@@ -9,9 +9,14 @@ function calcHours(entry, exit) {
   return Math.round(diff / 60 * 100) / 100;
 }
 
-// Public endpoint — no auth needed (employee scans on their phone)
 export async function POST(req) {
-  const body = await req.json();
+  let body;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
+  }
+
   let parsed;
   try {
     parsed = typeof body.payload === 'string' ? JSON.parse(body.payload) : body.payload;
@@ -19,31 +24,56 @@ export async function POST(req) {
     return NextResponse.json({ error: 'Invalid QR data' }, { status: 400 });
   }
 
-  const { token, employeeId, type } = parsed;
-  const db = readDB();
+  if (!parsed?.token || parsed?.employeeId === undefined || !parsed?.type) {
+    return NextResponse.json({ error: 'QR code is missing required fields' }, { status: 400 });
+  }
+
+  const token      = String(parsed.token);
+  const employeeId = Number(parsed.employeeId);
+  const type       = String(parsed.type);
+
+  if (!['entry', 'exit'].includes(type)) {
+    return NextResponse.json({ error: 'Invalid QR type' }, { status: 400 });
+  }
+
+  const db  = readDB();
   const now = Date.now();
 
-  // Find token
-  const qrIdx = db.qrTokens.findIndex(t => t.token === token && t.employeeId === employeeId && t.type === type);
-  if (qrIdx === -1) return NextResponse.json({ error: 'Invalid QR code' }, { status: 400 });
+  const qrIdx = db.qrTokens.findIndex(t =>
+    String(t.token)      === token &&
+    Number(t.employeeId) === employeeId &&
+    String(t.type)       === type
+  );
+
+  if (qrIdx === -1) {
+    return NextResponse.json({ error: 'QR code not found — please regenerate' }, { status: 400 });
+  }
 
   const qr = db.qrTokens[qrIdx];
-  if (qr.used) return NextResponse.json({ error: 'QR code already used' }, { status: 400 });
-  if (now > qr.expiresAt) return NextResponse.json({ error: 'QR code expired. Please generate a new one.' }, { status: 400 });
 
-  const emp = db.employees.find(e => e.id === employeeId);
-  if (!emp) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
+  if (qr.used) {
+    return NextResponse.json({ error: 'This QR code has already been used' }, { status: 400 });
+  }
+  if (now > qr.expiresAt) {
+    return NextResponse.json({ error: 'QR code expired — please generate a new one' }, { status: 400 });
+  }
 
-  const today = new Date().toISOString().split('T')[0];
+  const emp = db.employees.find(e => Number(e.id) === employeeId);
+  if (!emp) {
+    return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
+  }
+
+  const today   = new Date().toISOString().split('T')[0];
   const timeNow = new Date().toTimeString().slice(0, 5);
-
   let attendance;
 
   if (type === 'entry') {
-    // Check if already entered
-    const existing = db.attendance.find(a => a.employeeId === employeeId && a.date === today);
-    if (existing?.entryTime) return NextResponse.json({ error: 'Already checked in today' }, { status: 400 });
-
+    const existing = db.attendance.find(
+      a => Number(a.employeeId) === employeeId && a.date === today
+    );
+    if (existing?.entryTime) {
+      return NextResponse.json({ error: 'Already checked in today' }, { status: 400 });
+    }
     if (existing) {
       existing.entryTime = timeNow;
       attendance = existing;
@@ -52,29 +82,33 @@ export async function POST(req) {
       db.attendance.push(attendance);
     }
   } else {
-    // exit
-    const attIdx = db.attendance.findIndex(a => a.employeeId === employeeId && a.date === today);
-    if (attIdx === -1) return NextResponse.json({ error: 'No entry found for today' }, { status: 400 });
+    const attIdx = db.attendance.findIndex(
+      a => Number(a.employeeId) === employeeId && a.date === today
+    );
+    if (attIdx === -1) {
+      return NextResponse.json({ error: 'No check-in found for today — scan Entry QR first' }, { status: 400 });
+    }
     const att = db.attendance[attIdx];
-    if (att.exitTime) return NextResponse.json({ error: 'Already checked out today' }, { status: 400 });
-    att.exitTime = timeNow;
+    if (att.exitTime) {
+      return NextResponse.json({ error: 'Already checked out today' }, { status: 400 });
+    }
+    att.exitTime   = timeNow;
     att.hoursWorked = calcHours(att.entryTime, timeNow);
     attendance = att;
   }
 
-  // Mark token used
   db.qrTokens[qrIdx].used = true;
   writeDB(db);
 
   return NextResponse.json({
-    success: true,
+    success:      true,
     type,
     employeeName: emp.name,
     employeeRole: emp.role,
-    time: timeNow,
-    date: today,
-    hoursWorked: attendance.hoursWorked,
-    entryTime: attendance.entryTime,
-    exitTime: attendance.exitTime,
+    time:         timeNow,
+    date:         today,
+    hoursWorked:  attendance.hoursWorked,
+    entryTime:    attendance.entryTime,
+    exitTime:     attendance.exitTime,
   });
 }
